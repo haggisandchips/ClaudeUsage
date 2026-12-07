@@ -41,24 +41,29 @@ public partial class MainWindow : Window
     private const string RefreshIdleGlyph = "↻";
     private const string RefreshBusyGlyph = "▶";
 
-    private static readonly IBrush GoodBrush = new SolidColorBrush(Color.Parse("#4CAF50"));
-    private static readonly IBrush WarnBrush = new SolidColorBrush(Color.Parse("#FFB300"));
-    private static readonly IBrush BadBrush = new SolidColorBrush(Color.Parse("#E53935"));
+    // Progress-bar fill end points; the bar color is blended between them by projected
+    // usage (see UsagePace.Blend): green at 50%, orange at 80%, red at 100%.
+    private static readonly Color BarGreen = Color.Parse("#4CAF50");
+    private static readonly Color BarOrange = Color.Parse("#FF9800");
+    private static readonly Color BarRed = Color.Parse("#E53935");
     private static readonly IBrush IdleIconBrush = new SolidColorBrush(Color.Parse("#AAAAAA"));
     private static readonly IBrush FetchingGlowBrush = new SolidColorBrush(Color.Parse("#4CAF50"));
 
     /// <summary>
-    /// Traffic-light lens colors per band: a highlight/mid/shadow triple for the lens's
-    /// radial gradient - deliberately more saturated/luminous than the equivalent
-    /// progress-bar brushes above, so the lens reads as a lit LED rather than a flat
-    /// fill - plus the percent-text color that contrasts best against that band's lens.
+    /// Traffic-light lens colors at the green/orange/red end points: a highlight/mid/shadow
+    /// triple for the lens's radial gradient - deliberately more saturated/luminous than
+    /// the progress-bar colors above, so the lens reads as a lit LED rather than a flat
+    /// fill. Each stop is blended between these by projected usage, like the bars.
     /// </summary>
-    private static readonly (Color Highlight, Color Mid, Color Shadow, IBrush Text) GreenLight =
-        (Color.Parse("#B9F6CA"), Color.Parse("#00E676"), Color.Parse("#00B248"), Brushes.Black);
-    private static readonly (Color Highlight, Color Mid, Color Shadow, IBrush Text) AmberLight =
-        (Color.Parse("#FFECB3"), Color.Parse("#FFC400"), Color.Parse("#FF8F00"), Brushes.Black);
-    private static readonly (Color Highlight, Color Mid, Color Shadow, IBrush Text) RedLight =
-        (Color.Parse("#FF8A80"), Color.Parse("#FF1744"), Color.Parse("#C4001D"), Brushes.White);
+    private static readonly (Color Highlight, Color Mid, Color Shadow) GreenLight =
+        (Color.Parse("#B9F6CA"), Color.Parse("#00E676"), Color.Parse("#00B248"));
+    private static readonly (Color Highlight, Color Mid, Color Shadow) OrangeLight =
+        (Color.Parse("#FFD180"), Color.Parse("#FF9100"), Color.Parse("#E65100"));
+    private static readonly (Color Highlight, Color Mid, Color Shadow) RedLight =
+        (Color.Parse("#FF8A80"), Color.Parse("#FF1744"), Color.Parse("#C4001D"));
+
+    // Lens text switches from black to white once the lens is red enough for white to read better.
+    private const double LightTextWhiteFrom = 90;
 
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
     private readonly UsageClient _usageClient;
@@ -73,10 +78,10 @@ public partial class MainWindow : Window
     // must not re-arm the quiet-period debounce - see DragEnded's doc comment.
     private bool _isNativeDragging;
 
-    // Null until the first successful fetch reports a band, so that fetch itself never
-    // fires a "crossed" notification - only a genuine increase after that does.
-    private int? _lastSessionBand;
-    private int? _lastWeeklyBand;
+    // One per window: they remember the last projection (so the first fetch never fires a
+    // "crossed" notification) and when each threshold last alerted (for the cooldown).
+    private readonly PaceAlertTracker _sessionAlerts = new();
+    private readonly PaceAlertTracker _weeklyAlerts = new();
     private bool _sessionReachedLimit;
 
     public MainWindow()
@@ -589,11 +594,12 @@ public partial class MainWindow : Window
         switch (result.Status)
         {
             case UsageFetchStatus.Success:
-                Render(result.Usage!);
+                var now = DateTimeOffset.UtcNow;
+                Render(result.Usage!, now);
                 StatusText.Text = $"Updated {DateTime.Now:HH:mm:ss}";
                 UpdateTrayTooltip(result.Usage!);
-                UpdateTrayStatusIcon(result.Usage!);
-                CheckThresholdNotifications(result.Usage!);
+                UpdateTrayStatusIcon(result.Usage!, now);
+                CheckThresholdNotifications(result.Usage!, now);
                 CheckSessionResetNotification(result.Usage!);
                 break;
 
@@ -615,42 +621,53 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Render(UsageResponse usage)
+    private void Render(UsageResponse usage, DateTimeOffset now)
     {
-        RenderWindow(usage.FiveHour, SessionPercentText, SessionBar, SessionResetText);
-        RenderWindow(usage.SevenDay, WeeklyPercentText, WeeklyBar, WeeklyResetText);
-        RenderTrafficLight(usage.FiveHour);
+        RenderWindow(usage.FiveHour, UsagePace.SessionLength, now, SessionPercentText, SessionBar, SessionResetText);
+        RenderWindow(usage.SevenDay, UsagePace.WeeklyLength, now, WeeklyPercentText, WeeklyBar, WeeklyResetText);
+        RenderTrafficLight(usage.FiveHour, now);
     }
+
+    /// <summary>Projected end-of-window usage (see <see cref="UsagePace.Project"/>), or null with no data for the window.</summary>
+    private static double? Project(UsageWindow? window, TimeSpan windowLength, DateTimeOffset now) =>
+        window is null ? null : UsagePace.Project(window.Utilization, window.ResetsAt, windowLength, now);
+
+    // Early in a window a projection can run into the thousands; past this it's shown as a cap.
+    private static string FormatProjected(double projected) =>
+        projected >= 999.5 ? ">999%" : $"{projected:0}%";
 
     /// <summary>
     /// Drives the single-light traffic-light view from session (5h) usage only - kept in
     /// sync regardless of which view is currently visible, so switching views never shows
     /// stale data while waiting for the next poll.
     /// </summary>
-    private void RenderTrafficLight(UsageWindow? window)
+    private void RenderTrafficLight(UsageWindow? window, DateTimeOffset now)
     {
         if (window is null)
         {
             TrafficLightPercentText.Text = "--%";
             TrafficLightResetText.Text = " ";
-            ApplyLightColors(GreenLight);
+            ApplyLightColors(0);
             return;
         }
 
         var pct = Math.Clamp(window.Utilization, 0, 100);
         TrafficLightPercentText.Text = $"{pct:0}%";
         TrafficLightResetText.Text = window.ResetsAt is { } resetsAt ? FormatRemaining(resetsAt) : " ";
-        ApplyLightColors(pct >= 80 ? RedLight : pct >= 50 ? AmberLight : GreenLight);
+        ApplyLightColors(UsagePace.Project(window.Utilization, window.ResetsAt, UsagePace.SessionLength, now));
     }
 
-    private void ApplyLightColors((Color Highlight, Color Mid, Color Shadow, IBrush Text) light)
+    /// <summary>Colors the lens (each gradient stop blended green→orange→red) and its text by projected usage.</summary>
+    private void ApplyLightColors(double projected)
     {
         var stops = ((RadialGradientBrush)TrafficLightLens.Fill!).GradientStops;
-        stops[0].Color = light.Highlight;
-        stops[1].Color = light.Mid;
-        stops[2].Color = light.Shadow;
-        TrafficLightPercentText.Foreground = light.Text;
-        TrafficLightResetText.Foreground = light.Text;
+        stops[0].Color = UsagePace.Blend(projected, GreenLight.Highlight, OrangeLight.Highlight, RedLight.Highlight);
+        stops[1].Color = UsagePace.Blend(projected, GreenLight.Mid, OrangeLight.Mid, RedLight.Mid);
+        stops[2].Color = UsagePace.Blend(projected, GreenLight.Shadow, OrangeLight.Shadow, RedLight.Shadow);
+
+        var text = projected >= LightTextWhiteFrom ? Brushes.White : Brushes.Black;
+        TrafficLightPercentText.Foreground = text;
+        TrafficLightResetText.Foreground = text;
     }
 
     /// <summary>
@@ -738,56 +755,45 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Fires an OS-level notification the moment session/weekly usage newly crosses into
-    /// the amber or red band (same thresholds as the progress bar colors). Only fires on
-    /// an upward crossing, not every poll while already in that band.
+    /// Fires an OS-level notification when session/weekly projected usage (see
+    /// <see cref="UsagePace"/>) crosses 80% or 100% upwards - see PaceAlertTracker.Update
+    /// for the cooldown and when it stays quiet.
     /// </summary>
-    private void CheckThresholdNotifications(UsageResponse usage)
+    private void CheckThresholdNotifications(UsageResponse usage, DateTimeOffset now)
     {
-        NotifyIfBandIncreased("Session (5h)", usage.FiveHour?.Utilization, ref _lastSessionBand);
-        NotifyIfBandIncreased("Weekly", usage.SevenDay?.Utilization, ref _lastWeeklyBand);
+        NotifyIfPaceCrossed("Session (5h)", usage.FiveHour, UsagePace.SessionLength, _sessionAlerts, now);
+        NotifyIfPaceCrossed("Weekly", usage.SevenDay, UsagePace.WeeklyLength, _weeklyAlerts, now);
     }
 
-    private void NotifyIfBandIncreased(string label, double? utilization, ref int? lastBand)
+    private static void NotifyIfPaceCrossed(string label, UsageWindow? window, TimeSpan windowLength, PaceAlertTracker tracker, DateTimeOffset now)
     {
-        if (utilization is not { } pct)
+        if (Project(window, windowLength, now) is not { } projected)
         {
             return;
         }
 
-        var band = GetBand(pct);
-        var previous = lastBand;
-        lastBand = band;
-
-        if (previous is null || band <= previous)
+        if (tracker.Update(projected, now) is not { } threshold)
         {
             return;
         }
 
-        var title = band switch
-        {
-            2 => $"{label} usage is critical",
-            _ => $"{label} usage is high"
-        };
+        var title = threshold >= UsagePace.CriticalAt
+            ? $"{label} usage on pace to hit the limit"
+            : $"{label} usage running high";
 
-        OsNotificationService.Show(title, $"Now at {pct:0}%.");
+        var left = window!.ResetsAt is { } resetsAt ? $" with {FormatRemaining(resetsAt)} left" : "";
+        OsNotificationService.Show(title, $"At {Math.Clamp(window.Utilization, 0, 100):0}%{left} - on pace for {FormatProjected(projected)}.");
     }
 
+    // Raw (not projected) utilization that arms the session-reset notification below.
     private const double CriticalBandThreshold = 80;
-
-    private static int GetBand(double pct) => pct switch
-    {
-        >= CriticalBandThreshold => 2,
-        >= 50 => 1,
-        _ => 0
-    };
 
     /// <summary>
     /// Fires an OS-level notification when a session that had actually reached the usage
     /// limit is then observed back down near zero - a real reset is the only way that
     /// combination happens. Reset is only worth a notification once you were up against
     /// the limit in the first place, so this only arms once utilization has hit the
-    /// "critical" band (same 80% threshold as <see cref="GetBand"/>) and only fires once
+    /// 80% of actual (not projected) usage, and only fires once
     /// it's back down near zero, then disarms until the next time it climbs back to 80%+.
     ///
     /// This intentionally ignores small poll-to-poll dips at ordinary usage levels: the
@@ -840,22 +846,24 @@ public partial class MainWindow : Window
     private static readonly Dictionary<string, WindowIcon> TrayStatusIconCache = new();
 
     /// <summary>
-    /// Recolors the tray icon to match the worse of the two progress bars (same
-    /// thresholds as their fill color), so a glance at the tray shows whether
-    /// you're fine without opening the panel.
+    /// Recolors the tray icon by the worse of the two projected usages, at the same 80%
+    /// and 100% thresholds as the notifications, so a glance at the tray shows whether
+    /// you're on course to run out without opening the panel.
     /// </summary>
-    private static void UpdateTrayStatusIcon(UsageResponse usage)
+    private static void UpdateTrayStatusIcon(UsageResponse usage, DateTimeOffset now)
     {
         if (App.TrayIconInstance is not { } tray)
         {
             return;
         }
 
-        var worst = Math.Max(usage.FiveHour?.Utilization ?? 0, usage.SevenDay?.Utilization ?? 0);
+        var worst = Math.Max(
+            Project(usage.FiveHour, UsagePace.SessionLength, now) ?? 0,
+            Project(usage.SevenDay, UsagePace.WeeklyLength, now) ?? 0);
         var fileName = worst switch
         {
-            >= 80 => TrayIconCritical,
-            >= 50 => TrayIconWarn,
+            >= UsagePace.CriticalAt => TrayIconCritical,
+            >= UsagePace.WarnAt => TrayIconWarn,
             _ => TrayIconGood
         };
 
@@ -874,7 +882,12 @@ public partial class MainWindow : Window
         return icon;
     }
 
-    private static void RenderWindow(UsageWindow? window, TextBlock percentText, ProgressBar bar, TextBlock resetText)
+    /// <summary>
+    /// The bar length shows actual usage; its color shows projected usage (so a short bar
+    /// can already be red when it's filling too fast), and the caption gives that
+    /// projection as "on pace for N%" so the color is explained.
+    /// </summary>
+    private static void RenderWindow(UsageWindow? window, TimeSpan windowLength, DateTimeOffset now, TextBlock percentText, ProgressBar bar, TextBlock resetText)
     {
         if (window is null)
         {
@@ -885,10 +898,13 @@ public partial class MainWindow : Window
         }
 
         var pct = Math.Clamp(window.Utilization, 0, 100);
+        var projected = UsagePace.Project(window.Utilization, window.ResetsAt, windowLength, now);
         percentText.Text = $"{pct:0}%";
         bar.Value = pct;
-        bar.Foreground = pct >= 80 ? BadBrush : pct >= 50 ? WarnBrush : GoodBrush;
-        resetText.Text = window.ResetsAt is { } resetsAt ? $"resets {FormatRelative(resetsAt)}" : " ";
+        bar.Foreground = new SolidColorBrush(UsagePace.Blend(projected, BarGreen, BarOrange, BarRed));
+        resetText.Text = window.ResetsAt is { } resetsAt
+            ? $"resets {FormatRelative(resetsAt)} · on pace for {FormatProjected(projected)}"
+            : " ";
     }
 
     private static string FormatRelative(DateTimeOffset resetsAt)

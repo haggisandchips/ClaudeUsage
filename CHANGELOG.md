@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-07
+
+### Changed
+
+- Colors and notifications now follow *projected* usage, which is the current usage
+  extrapolated to the end of the window at its rate so far, rather than the raw
+  percentage. For example, 25% used half way through a 5h session is on pace for 50%,
+  and 50% used at that point is on pace for 100%. This applies to both the session (5h)
+  and weekly windows, so running out is flagged well before the bar is nearly full.
+  - Progress bars and the Traffic Light lens blend smoothly from green (on pace for 50%
+    or less) through orange (80%) to red (100% or more). The bar length still shows
+    actual usage, and the caption under each bar shows the projection ("on pace for N%").
+  - The tray icon turns amber at 80% projected and red at 100%.
+  - Notifications fire each time the projection crosses 80% or 100% going up, never when
+    it drops back. Each threshold has its own 15-minute cooldown, so crossing 80% and then
+    100% shortly after sends both, but bobbing back and forth over one threshold doesn't
+    send repeated alerts.
+
 ## [1.3.1] - 2026-09-09
 
 ### Fixed
